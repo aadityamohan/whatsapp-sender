@@ -33,21 +33,24 @@ This repo ships with a `Dockerfile` and `railway.toml`. Deployment steps:
 4. **Add a Volume** (Service → Settings → Volumes):
    - Mount path: `/data`
    - This is where the WhatsApp Web session is persisted across redeploys.
-5. Wait for the build to finish, open the generated URL, and scan the QR with
+5. Set `APP_PASSWORD` (Service → Variables). The server refuses to start without it,
+   because anyone who opens the app can send from the linked phone.
+6. Wait for the build to finish, open the generated URL, and scan the QR with
    WhatsApp → **Linked Devices → Link a Device**.
 
-### Environment variables (all optional)
+### Environment variables
 
 | Var | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
-| `HOST` | `0.0.0.0` | Bind address |
+| `HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Bind address |
+| `APP_PASSWORD` | none | Required when `HOST` is not localhost. Any username, this password |
 | `PUPPETEER_EXECUTABLE_PATH` | `/usr/bin/chromium` (in Docker) | Chrome binary |
 | `WA_AUTH_DIR` | `/data/.wwebjs_auth` (in Docker) | Where WhatsApp Web session is stored |
 
 ### Health check
 
-`GET /healthz` returns `{ ok: true, wa: <status> }` — Railway uses this to
+`GET /healthz` returns `{ ok: true }` — Railway uses this to
 decide if the deployment is healthy.
 
 ## Run via Docker locally

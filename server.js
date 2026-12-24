@@ -1,5 +1,6 @@
 const express = require("express");
 const http = require("http");
+const crypto = require("crypto");
 const { Server } = require("socket.io");
 const multer = require("multer");
 const csv = require("csv-parser");
@@ -12,7 +13,35 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-app.use(express.json());
+// ─── Access control ───────────────────────────────────────────────────────────
+// There is one WhatsApp session per server, so whoever can open this app can send
+// from the linked phone. Local use needs no password; any other host requires one.
+const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || "127.0.0.1";
+const APP_PASSWORD = process.env.APP_PASSWORD || "";
+
+if (!["127.0.0.1", "localhost", "::1"].includes(HOST) && !APP_PASSWORD) {
+  console.error("Refusing to start: set APP_PASSWORD when HOST is not localhost.");
+  process.exit(1);
+}
+
+const digest = (s) => crypto.createHash("sha256").update(s).digest();
+
+function requirePassword(req, res, next) {
+  if (!APP_PASSWORD) return next();
+  const [scheme, value = ""] = (req.headers.authorization || "").split(" ");
+  const given = Buffer.from(value, "base64").toString().split(":").slice(1).join(":");
+  if (scheme === "Basic" && crypto.timingSafeEqual(digest(given), digest(APP_PASSWORD))) return next();
+  res.writeHead(401, { "WWW-Authenticate": 'Basic realm="WhatsApp Sender"' });
+  res.end("Password required");
+}
+
+// ─── Health check (used by Railway / load balancers) ──────────────────────────
+app.get("/healthz", (req, res) => res.json({ ok: true }));
+
+app.use(requirePassword);
+io.engine.use(requirePassword);
+app.use(express.json({ limit: "5mb" })); // contact lists are posted as JSON
 app.use(express.static(path.join(__dirname, "public")));
 
 // ─── Multer (CSV upload, memory only) ─────────────────────────────────────────
@@ -27,7 +56,7 @@ const upload = multer({
 
 // ─── Multer (PDF upload, disk storage) ────────────────────────────────────────
 const pdfDir = path.join(__dirname, ".tmp_uploads");
-if (!fs.existsSync(pdfDir)) fs.mkdirSync(pdfDir);
+fs.mkdirSync(pdfDir, { recursive: true });
 
 const uploadPdf = multer({
   storage: multer.diskStorage({
@@ -45,6 +74,7 @@ const uploadPdf = multer({
 let waClient = null;
 let waStatus = "disconnected"; // disconnected | initializing | qr | connected
 let waPhone = null;
+let waQrImage = null; // kept so a page opened mid-login still shows the code
 let isSending = false;
 let sendAbort = false;
 
@@ -96,8 +126,8 @@ function createClient() {
 
   client.on("qr", async (qr) => {
     waStatus = "qr";
-    const qrImage = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
-    io.emit("wa:status", { status: "qr", qrImage });
+    waQrImage = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+    io.emit("wa:status", { status: "qr", qrImage: waQrImage });
     console.log("📱 QR code ready — scan in browser");
   });
 
@@ -145,7 +175,16 @@ async function connectWhatsApp() {
   io.emit("wa:status", { status: "initializing", percent: 0, message: "Starting..." });
 
   waClient = createClient();
-  await waClient.initialize();
+  try {
+    await waClient.initialize();
+  } catch (e) {
+    // without this the status stays "initializing" and Connect never works again
+    await waClient?.destroy().catch(() => {});
+    waClient = null;
+    waStatus = "disconnected";
+    io.emit("wa:status", { status: "disconnected" });
+    throw e;
+  }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -230,6 +269,8 @@ app.post("/api/send", async (req, res) => {
   if (!rows?.length) return res.status(400).json({ error: "No contacts provided" });
   if (!phoneColumn) return res.status(400).json({ error: "Phone column not specified" });
   if (!message?.trim()) return res.status(400).json({ error: "Message is empty" });
+  // only names this server generated: the file is sent, then deleted
+  if (pdfFilename && !/^pdf_\d+\.pdf$/.test(pdfFilename)) return res.status(400).json({ error: "Invalid attachment" });
 
   isSending = true;
   sendAbort = false;
@@ -303,21 +344,16 @@ app.post("/api/send/stop", (req, res) => {
 
 // ─── Socket.io ─────────────────────────────────────────────────────────────────
 io.on("connection", (socket) => {
-  socket.emit("wa:status", { status: waStatus, phone: waPhone });
+  socket.emit("wa:status", { status: waStatus, phone: waPhone, qrImage: waStatus === "qr" ? waQrImage : undefined });
 });
-
-// ─── Health check (used by Railway / load balancers) ──────────────────────────
-app.get("/healthz", (req, res) => res.json({ ok: true, wa: waStatus }));
 
 // ─── Auto-reconnect if auth exists ────────────────────────────────────────────
 if (fs.existsSync(AUTH_DIR)) {
   console.log("🔁 Found saved session — reconnecting...");
-  connectWhatsApp();
+  connectWhatsApp().catch((e) => console.error("Reconnect failed:", e.message));
 }
 
 // ─── Start server ──────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3000;
-const HOST = process.env.HOST || "0.0.0.0";
 server.listen(PORT, HOST, () => {
   console.log(`\n╔══════════════════════════════════════╗`);
   console.log(`║  WhatsApp Sender (Educational)        ║`);

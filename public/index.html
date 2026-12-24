@@ -398,7 +398,7 @@
   let uploadedPdf = null; // { filename, originalName }
 
   // ── Socket events ────────────────────────────────────────────────
-  socket.on('wa:status', ({ status, qrImage, phone }) => {
+  socket.on('wa:status', ({ status, qrImage, phone, percent }) => {
     const dot   = document.getElementById('wa-dot');
     const label = document.getElementById('wa-label');
     const qrImg = document.getElementById('qr-img');
@@ -493,7 +493,8 @@
 
   // ── WA Connect / Disconnect ──────────────────────────────────────
   async function connectWA() {
-    await fetch('/api/wa/connect', { method: 'POST' });
+    const res = await fetch('/api/wa/connect', { method: 'POST' });
+    if (!res.ok) alert((await res.json()).error || 'Could not connect');
   }
 
   async function disconnectWA() {
