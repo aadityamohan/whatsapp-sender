@@ -77,6 +77,7 @@ let waPhone = null;
 let waQrImage = null; // kept so a page opened mid-login still shows the code
 let isSending = false;
 let sendAbort = false;
+let run = null; // last send: { id, active, results }, replayed to pages that reload mid-send
 
 // ─── Chrome executable detection ──────────────────────────────────────────────
 // Order of preference:
@@ -154,6 +155,7 @@ function createClient() {
     waStatus = "disconnected";
     waPhone = null;
     waClient = null;
+    sendAbort = true;
     io.emit("wa:status", { status: "disconnected" });
     console.log("📴 Disconnected:", reason);
   });
@@ -189,8 +191,8 @@ async function connectWhatsApp() {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function formatPhone(raw) {
-  let digits = raw.replace(/\D/g, "");
-  if (digits.length === 10) digits = "91" + digits; // India default
+  let digits = String(raw).replace(/\D/g, "").replace(/^0+/, "");
+  if (digits.length === 10 && !String(raw).trim().startsWith("+")) digits = "91" + digits; // India default
   return digits + "@c.us";
 }
 
@@ -199,8 +201,11 @@ function sleep(ms) {
 }
 
 function personalise(template, row) {
-  return template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
-    return row[key] ?? row[key.toLowerCase()] ?? `{{${key}}}`;
+  const keys = Object.keys(row);
+  return template.replace(/\{\{([^{}]+)\}\}/g, (all, raw) => {
+    const key = raw.trim();
+    const col = keys.find((k) => k === key) ?? keys.find((k) => k.trim().toLowerCase() === key.toLowerCase());
+    return col === undefined ? all : row[col] ?? "";
   });
 }
 
@@ -218,6 +223,7 @@ app.post("/api/wa/connect", async (req, res) => {
 app.post("/api/wa/disconnect", async (req, res) => {
   try {
     if (waClient) {
+      sendAbort = true;
       await waClient.destroy();
       waClient = null;
     }
@@ -264,17 +270,25 @@ app.post("/api/send", async (req, res) => {
   if (waStatus !== "connected") return res.status(400).json({ error: "WhatsApp is not connected" });
   if (isSending) return res.status(400).json({ error: "Already sending" });
 
-  const { rows, phoneColumn, message, minDelay = 5, maxDelay = 10, pdfFilename, pdfOriginalName } = req.body;
+  const { rows, phoneColumn, message, pdfFilename, pdfOriginalName } = req.body;
+  const minDelay = Math.min(300, Math.max(3, Number(req.body.minDelay) || 5));
+  const maxDelay = Math.min(300, Math.max(minDelay, Number(req.body.maxDelay) || 10));
 
   if (!rows?.length) return res.status(400).json({ error: "No contacts provided" });
   if (!phoneColumn) return res.status(400).json({ error: "Phone column not specified" });
   if (!message?.trim()) return res.status(400).json({ error: "Message is empty" });
   // only names this server generated: the file is sent, then deleted
   if (pdfFilename && !/^pdf_\d+\.pdf$/.test(pdfFilename)) return res.status(400).json({ error: "Invalid attachment" });
+  if (pdfFilename && !fs.existsSync(path.join(pdfDir, pdfFilename))) return res.status(400).json({ error: "The PDF is no longer on the server. Attach it again." });
 
   isSending = true;
   sendAbort = false;
-  res.json({ ok: true, total: rows.length });
+  run = { id: Date.now(), active: true, results: [] };
+  res.json({ ok: true, id: run.id, total: rows.length });
+  const report = (result) => {
+    run.results.push(result);
+    io.emit("send:result", { ...result, total: rows.length });
+  };
 
   (async () => {
     let sent = 0, failed = 0;
@@ -290,13 +304,13 @@ app.post("/api/send", async (req, res) => {
     }
 
     for (let i = 0; i < rows.length; i++) {
-      if (sendAbort) { io.emit("send:aborted", { sent, failed }); break; }
+      if (sendAbort) break;
 
       const row = rows[i];
       const rawPhone = row[phoneColumn];
 
       if (!rawPhone) {
-        io.emit("send:result", { index: i, phone: rawPhone, status: "skip", reason: "Empty phone", sent, failed: ++failed, total: rows.length });
+        report({ index: i, phone: rawPhone, status: "skip", reason: "Empty phone", sent, failed: ++failed });
         continue;
       }
 
@@ -306,7 +320,7 @@ app.post("/api/send", async (req, res) => {
       try {
         const isRegistered = await waClient.isRegisteredUser(phone);
         if (!isRegistered) {
-          io.emit("send:result", { index: i, phone: rawPhone, status: "failed", reason: "Not on WhatsApp", sent, failed: ++failed, total: rows.length });
+          report({ index: i, phone: rawPhone, status: "failed", reason: "Not on WhatsApp", sent, failed: ++failed });
         } else {
           if (media) {
             await waClient.sendMessage(phone, media, { caption: text });
@@ -314,21 +328,21 @@ app.post("/api/send", async (req, res) => {
             await waClient.sendMessage(phone, text);
           }
           sent++;
-          io.emit("send:result", { index: i, phone: rawPhone, status: "sent", sent, failed, total: rows.length });
+          report({ index: i, phone: rawPhone, status: "sent", sent, failed });
         }
       } catch (err) {
-        io.emit("send:result", { index: i, phone: rawPhone, status: "failed", reason: err.message, sent, failed: ++failed, total: rows.length });
+        report({ index: i, phone: rawPhone, status: "failed", reason: err.message, sent, failed: ++failed });
       }
 
       if (i < rows.length - 1 && !sendAbort) {
         const delay = (Math.random() * (maxDelay - minDelay) + minDelay) * 1000;
         io.emit("send:waiting", { delay: Math.round(delay / 1000), next: i + 1 });
-        await sleep(delay);
+        for (const end = Date.now() + delay; !sendAbort && Date.now() < end; ) await sleep(200);
       }
     }
 
-    isSending = false;
-    io.emit("send:done", { sent, failed, total: rows.length });
+    isSending = run.active = false;
+    io.emit("send:done", { stopped: sendAbort, sent, failed, total: rows.length });
 
     if (pdfFilename) {
       const pdfPath = path.join(pdfDir, pdfFilename);
@@ -342,9 +356,13 @@ app.post("/api/send/stop", (req, res) => {
   res.json({ ok: true });
 });
 
+// Upload errors would otherwise come back as an HTML page
+app.use((err, req, res, next) => res.status(err.status || 400).json({ error: err.message }));
+
 // ─── Socket.io ─────────────────────────────────────────────────────────────────
 io.on("connection", (socket) => {
   socket.emit("wa:status", { status: waStatus, phone: waPhone, qrImage: waStatus === "qr" ? waQrImage : undefined });
+  socket.emit("send:state", run || { id: null, active: false, results: [] });
 });
 
 // ─── Auto-reconnect if auth exists ────────────────────────────────────────────

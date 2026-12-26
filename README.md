@@ -1,9 +1,10 @@
 # whatsapp-sender
 
-A web-based WhatsApp bulk messaging tool for testing and education — features QR
-login, CSV / manual contact import, personalised message templates with
-`{{variables}}`, rich text formatting (bold, italic, strikethrough), configurable
-send delay, and real-time progress tracking.
+Write one message and send each person their own copy over WhatsApp, for testing and
+education. Features QR login, CSV or pasted contacts, `{{column}}` variables with a
+live preview of what each person will get, checks for bad and repeated numbers, PDF
+attachments, a configurable delay, live progress, retry for failed messages and a
+CSV of the results.
 
 > ⚠️ **Educational / testing use only.** Only message people who have given
 > explicit consent. Spamming via WhatsApp violates WhatsApp's Terms of Service
